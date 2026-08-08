@@ -1,0 +1,43 @@
+[gd_scene load_steps=10 format=3]
+
+[ext_resource path="res://src/main.gd" type="Script" id="1_main"]
+[ext_resource path="res://src/presentation/battle_input.gd" type="Script" id="2_input"]
+[ext_resource path="res://src/presentation/battle_view.gd" type="Script" id="3_view"]
+[ext_resource path="res://src/presentation/ui/battle_hud.gd" type="Script" id="4_hud"]
+[ext_resource path="res://src/presentation/ui/skill_panel.gd" type="Script" id="5_skill"]
+[ext_resource path="res://src/presentation/ui/loadout_panel.gd" type="Script" id="6_loadout"]
+[ext_resource path="res://src/presentation/ui/enemy_config_panel.gd" type="Script" id="7_enemy"]
+[ext_resource path="res://src/presentation/ui/cad_ui_template.gd" type="Script" id="8_template"]
+[ext_resource path="res://src/presentation/ui/ai_behavior_tree_panel.gd" type="Script" id="9_behavior_tree"]
+
+[node name="BattleDemo" type="Node2D"]
+script = ExtResource("1_main")
+
+[node name="BattleInput" type="Node" parent="."]
+script = ExtResource("2_input")
+
+[node name="BattleView" type="Node2D" parent="."]
+script = ExtResource("3_view")
+
+[node name="CanvasLayer" type="CanvasLayer" parent="."]
+
+[node name="BattleHUD" type="Control" parent="CanvasLayer"]
+script = ExtResource("4_hud")
+
+[node name="SkillPanel" type="Control" parent="CanvasLayer/BattleHUD"]
+script = ExtResource("5_skill")
+
+[node name="LoadoutPanel" type="Control" parent="CanvasLayer/BattleHUD"]
+script = ExtResource("6_loadout")
+
+[node name="EnemyConfigPanel" type="Control" parent="CanvasLayer/BattleHUD"]
+visible = false
+script = ExtResource("7_enemy")
+
+[node name="CADUITemplate" type="Control" parent="CanvasLayer/BattleHUD"]
+visible = false
+script = ExtResource("8_template")
+
+[node name="AIBehaviorTreePanel" type="Control" parent="CanvasLayer/BattleHUD"]
+visible = false
+script = ExtResource("9_behavior_tree")

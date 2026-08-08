@@ -1,0 +1,6 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource path="res://src/presentation/ui/loadout_panel.gd" type="Script" id="1"]
+
+[node name="LoadoutPanel" type="Control"]
+script = ExtResource("1")

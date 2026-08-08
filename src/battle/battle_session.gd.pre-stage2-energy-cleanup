@@ -1,0 +1,1312 @@
+class_name BattleSession
+extends Node
+
+const TacticalAIClass = preload("res://src/ai/fleet_tactical_ai.gd")
+const ShipSteeringClass = preload("res://src/simulation/ship_steering.gd")
+const SkillCatalogClass = preload("res://src/model/skill_catalog.gd")
+const SkillDeciderClass = preload("res://src/ai/skill_decider.gd")
+const WeaponCatalogClass = preload("res://src/model/weapon_catalog.gd")
+const EnemySpawnerClass = preload("res://src/generation/enemy_spawner.gd")
+const CombatSystemClass = preload("res://src/simulation/combat_system.gd")
+const BattleSimulationClass = preload("res://src/simulation/battle_simulation.gd")
+const BattleQueriesClass = preload("res://src/battle/battle_queries.gd")
+const EnergySystemClass = preload("res://src/simulation/energy_system.gd")
+
+const LEFT_PANEL := Rect2(18.0, 102.0, 212.0, 778.0)
+const WORLD := Rect2(248.0, 102.0, 800.0, 778.0)
+const OBSTACLES := [
+	{"name": "近轨碎岩", "pos": Vector2(610.0, 455.0), "radius": 54.0, "color": Color("526b63")},
+	{"name": "废弃中继站", "pos": Vector2(980.0, 1080.0), "radius": 96.0, "color": Color("68745f")},
+	{"name": "裂隙残骸带", "pos": Vector2(1330.0, 590.0), "radius": 142.0, "color": Color("75665b")},
+	{"name": "远端冰岩", "pos": Vector2(1820.0, 1015.0), "radius": 78.0, "color": Color("53687c")},
+	{"name": "深空巨构残片", "pos": Vector2(2440.0, 430.0), "radius": 218.0, "color": Color("796655")}
+]
+const HUD_X := 1068.0
+const COMMAND_MAX := 6.0
+const COMMAND_RECOVERY := 0.24
+const ENERGY_MAX := 153.0 # 原 90 的 1.7 倍
+const ENERGY_REGEN := 6.4
+const SWARM_MAX := 10
+const SWARM_AI_INTERVAL := Vector2(2.8, 4.2)
+const INTENTS := ["formation", "follow", "wander", "charge", "flank", "support", "evade"]
+const INTENT_NAMES := {
+	"formation": "保持队形",
+	"follow": "跟随路径",
+	"wander": "游走牵制",
+	"charge": "冲锋压制",
+	"flank": "包抄侧击",
+	"support": "援护友军",
+	"evade": "规避撤离"
+}
+const GEAR_SPEED := [28.0, 52.0, 84.0]
+const LONG_RANGE := 490.0
+const SHORT_RANGE := 235.0
+const TIME_SCALES := [0.25, 0.5, 1.0, 2.0]
+const FRIENDLY_COLOR := Color("42a5ff")
+const ENEMY_COLOR := Color("ff3d3d")
+const PANEL := Color("000000e8")
+const TEXT := Color("f2fff5")
+const TERMINAL_GREEN := Color("00ff66")
+const TERMINAL_CYAN := Color("00ffff")
+const TERMINAL_YELLOW := Color("ffff00")
+const TERMINAL_DIM := Color("79a98a")
+const TERMINAL_LINE := Color("ffffff")
+
+var ships: Array[Dictionary] = []
+var waypoints: Array[Vector2] = []
+var command_points := 4.0
+var sim_time := 0.0
+var decision_clock := 0.0
+var time_scale_index := 2
+var shift_path_clock := 0.0
+var map_zoom := 0.46
+var camera_center := Vector2(1100.0, 750.0)
+var selected_ship_id := ""
+var selected_ship_ids: Array[String] = []
+var selected_enemy_id := ""
+var selected_enemy_ids: Array[String] = []
+var menu_ship_id := ""
+var menu_position := Vector2.ZERO
+var dragging_waypoint_index := -1
+var is_panning := false
+var pan_last_mouse := Vector2.ZERO
+var pending_click_position := Vector2.ZERO
+var is_pointer_down := false
+var is_box_selecting := false
+var selection_box := Rect2()
+var laser_traces: Array[Dictionary] = []
+var event_log: Array[String] = []
+var rng := RandomNumberGenerator.new()
+var font: Font
+var tactical_ai: FleetTacticalAI = TacticalAIClass.new()
+var skill_decider: SkillDecider = SkillDeciderClass.new()
+var enemy_mode := "standard"
+var swarm_spawn_clock := 2.0
+var swarm_serial := 0
+var enemy_spawner: EnemySpawner = EnemySpawnerClass.new()
+var combat_system: CombatSystem = CombatSystemClass.new()
+var battle_simulation: BattleSimulation = BattleSimulationClass.new()
+var battle_queries: BattleQueries = BattleQueriesClass.new()
+var energy_system: EnergySystem = EnergySystemClass.new()
+var tactical_layer := "none"
+
+
+func _ready() -> void:
+	rng.seed = 1701
+	font = ThemeDB.fallback_font
+	_build_demo_fleet()
+	_add_log("演习开始：左键规划路径，右键己方舰船下达战术意图。")
+
+
+func _process(delta: float) -> void:
+	battle_simulation.update(self, delta)
+
+
+func _add_waypoint(point: Vector2) -> void:
+	if not waypoints.is_empty() and waypoints.back().distance_to(point) < 24.0:
+		return
+	if waypoints.is_empty():
+		for index in ships.size():
+			var ship: Dictionary = ships[index]
+			ship.route_index = 0
+			ships[index] = ship
+	waypoints.append(point)
+	_add_log("新增路径点 %d。" % waypoints.size())
+
+
+func _issue_path_point(point: Vector2, append: bool) -> void:
+	if not append:
+		waypoints.clear()
+		for index in ships.size():
+			var ship: Dictionary = ships[index]
+			ship.route_index = 0
+			ships[index] = ship
+		_add_log("新导航命令：覆盖旧路径。")
+	_add_waypoint(point)
+
+
+func _cycle_tactical_layer() -> void:
+	var layers := ["none", "team_mood", "friendly_weapon", "enemy_weapon"]
+	var index := (layers.find(tactical_layer) + 1) % layers.size()
+	tactical_layer = String(layers[index])
+	_add_log("战术场图层：%s。" % _tactical_layer_name())
+
+
+func _tactical_layer_name() -> String:
+	return {
+		"none": "关闭",
+		"team_mood": "团队氛围场",
+		"friendly_weapon": "友方武器优势场",
+		"enemy_weapon": "敌方武器优势场"
+	}.get(tactical_layer, "关闭")
+
+
+func _toggle_enemy_mode() -> void:
+	enemy_mode = "swarm" if enemy_mode == "standard" else "standard"
+	if enemy_mode == "swarm":
+		enemy_spawner.enter_swarm_mode(self)
+	else:
+		enemy_spawner.enter_standard_mode(self)
+	_add_log("敌方模式：%s。" % ("蜂群增援" if enemy_mode == "swarm" else "标准编队"))
+	return
+	if enemy_mode == "swarm":
+		# 切换模式立即给出可见的首批增援，之后才走随机持续刷新。
+		_remove_enemy_kind("standard")
+		if _alive_enemy_kind("swarm") == 0:
+			_spawn_swarm_cluster(rng.randi_range(1, 3))
+		swarm_spawn_clock = 1.4
+	else:
+		_remove_enemy_kind("swarm")
+		_add_standard_enemy_roster()
+		swarm_spawn_clock = 2.0
+	_add_log("敌方模式：%s。" % ("蜂群增援" if enemy_mode == "swarm" else "标准编队"))
+
+
+func _reset_demo() -> void:
+	var npc_configuration := _capture_npc_configuration()
+	rng.seed = 1701
+	ships.clear()
+	waypoints.clear()
+	laser_traces.clear()
+	event_log.clear()
+	command_points = 4.0
+	sim_time = 0.0
+	decision_clock = 0.0
+	swarm_spawn_clock = 2.0
+	swarm_serial = 0
+	selected_ship_id = ""
+	selected_enemy_id = ""
+	selected_enemy_ids.clear()
+	menu_ship_id = ""
+	_build_demo_fleet()
+	if enemy_mode == "swarm":
+		_remove_enemy_kind("standard")
+		_spawn_swarm_cluster(rng.randi_range(1, 3))
+	_restore_npc_configuration(npc_configuration)
+	_add_log("演习重置：已保留 NPC 分配、性格与技能装配。")
+
+
+func _capture_npc_configuration() -> Dictionary:
+	var configuration: Dictionary = {}
+	for ship in ships:
+		if ship.team != "friendly":
+			continue
+		configuration[String(ship.id)] = {
+			"npc_id": ship.get("npc_id", ""),
+			"npc_name": ship.get("npc_name", ""),
+			"personality": ship.get("personality", {}).duplicate(true),
+			"skill_library": ship.get("skill_library", []).duplicate(),
+			"equipped_skills": ship.get("equipped_skills", []).duplicate()
+		}
+	return configuration
+
+
+func _restore_npc_configuration(configuration: Dictionary) -> void:
+	for index in ships.size():
+		var ship: Dictionary = ships[index]
+		var saved: Dictionary = configuration.get(String(ship.id), {})
+		if saved.is_empty():
+			continue
+		for key in ["npc_id", "npc_name", "personality", "skill_library", "equipped_skills"]:
+			ship[key] = saved[key]
+		var fresh_states: Dictionary = {}
+		for skill_id in SkillCatalogClass.ids():
+			fresh_states[skill_id] = {"cooldown": 0.0, "active_remaining": 0.0}
+		ship.skill_states = fresh_states
+		ships[index] = ship
+
+
+func _build_demo_fleet() -> void:
+	ships = [
+		_make_ship("lin_ce", "林策·巡洋舰", "friendly", Vector2(230, 520), 0.0, 300.0, 98.0, 1.0, {
+			"aggression": 0.36, "prudence": 0.84, "coordination": 0.78, "discipline": 0.86,
+			"label": "稳健统筹"
+		}),
+		_make_ship("han_lie", "韩烈·突击舰", "friendly", Vector2(230, 750), 0.0, 290.0, 104.0, 1.05, {
+			"aggression": 0.88, "prudence": 0.24, "coordination": 0.28, "discipline": 0.32,
+			"label": "锋锐突击"
+		}),
+		_make_ship("su_lan", "苏岚·护卫舰", "friendly", Vector2(230, 980), 0.0, 285.0, 101.0, 1.02, {
+			"aggression": 0.66, "prudence": 0.52, "coordination": 0.92, "discipline": 0.68,
+			"label": "侧翼护航"
+		}),
+		_make_ship("raider_1", "敌·先锋", "enemy", Vector2(1870, 300), PI, 220.0, 91.0, 0.84, {}),
+		_make_ship("raider_2", "敌·突击", "enemy", Vector2(1960, 520), PI, 214.0, 93.0, 0.84, {}),
+		_make_ship("raider_3", "敌·巡航", "enemy", Vector2(1820, 750), PI, 210.0, 89.0, 0.82, {}),
+		_make_ship("raider_4", "敌·护卫", "enemy", Vector2(1980, 980), PI, 220.0, 94.0, 0.84, {}),
+		_make_ship("raider_5", "敌·压制", "enemy", Vector2(1840, 1200), PI, 214.0, 88.0, 0.80, {})
+	]
+	for index in ships.size():
+		var ship: Dictionary = ships[index]
+		_rebuild_combat_curve(ship)
+		ships[index] = ship
+
+
+func _make_ship(
+	id: String, display_name: String, team: String, position: Vector2, heading: float,
+	hull_max: float, top_speed: float, combat_scale: float, personality: Dictionary
+) -> Dictionary:
+	var equipped_weapons: Array[String] = []
+	equipped_weapons.assign({
+		"lin_ce": ["beam_array", "pulse_laser"],
+		"han_lie": ["scatter_cannon", "siege_cannon"],
+		"su_lan": ["rail_lance", "pulse_laser"],
+		"raider_1": ["pulse_laser", "beam_array"],
+		"raider_2": ["scatter_cannon", "siege_cannon"],
+		"raider_3": ["rail_lance", "pulse_laser"],
+		"raider_4": ["beam_array", "scatter_cannon"],
+		"raider_5": ["siege_cannon", "pulse_laser"]
+	}.get(id, ["pulse_laser", "beam_array"]))
+	var weapon_cooldowns: Dictionary = {}
+	for weapon_id_variant in equipped_weapons:
+		weapon_cooldowns[String(weapon_id_variant)] = rng.randf_range(0.0, 1.8)
+	var skill_library: Array[String] = []
+	if team == "friendly":
+		var starting_skills: Array = {
+			"lin_ce": ["defense", "precision"],
+			"han_lie": ["focus", "precision"],
+			"su_lan": ["defense", "focus"]
+		}.get(id, [])
+		for skill_id_variant in starting_skills:
+			skill_library.append(String(skill_id_variant))
+	var skill_states: Dictionary = {}
+	for skill_id in SkillCatalogClass.ids():
+		skill_states[skill_id] = {"cooldown": 0.0, "active_remaining": 0.0}
+	return {
+		"id": id, "name": display_name, "team": team, "pos": position, "heading": heading,
+		"speed": 0.0, "top_speed": top_speed, "hull": hull_max, "hull_max": hull_max,
+		"energy": ENERGY_MAX, "energy_max": ENERGY_MAX, "gear": 1, "gear_lock": 0.0,
+		"route_index": 0,
+		"formation_rank": {"lin_ce": 0, "han_lie": 1, "su_lan": 2}.get(id, 0),
+		"intent": "formation" if team == "friendly" else "wander", "intent_lock": 0.0,
+		"command_intent": "", "command_time": 0.0, "command_bias": 0.0, "command_strength": 1.0,
+		"decision": "等待态势", "personality": personality, "flank_side": -1.0 if rng.randf() < 0.5 else 1.0,
+		"long_cd": rng.randf_range(0.0, 2.8), "short_cd": rng.randf_range(0.0, 1.4),
+		"combat_scale": combat_scale, "long_range": LONG_RANGE * (0.90 if team == "enemy" else 1.0),
+		"short_range": SHORT_RANGE * (0.90 if team == "enemy" else 1.0), "alive": true, "last_target": "",
+		"equipped_weapons": equipped_weapons, "weapon_cooldowns": weapon_cooldowns, "combat_curve": {}, "curve_damage_band": 4, "preferred_range": 330.0,
+		"skill_library": skill_library, "equipped_skills": skill_library.duplicate(), "skill_states": skill_states,
+		"attacked_friendly": false, "energy_mode": "balanced", "skill_reason": "等待技能窗口",
+		"enemy_kind": "standard", "enemy_value": {"raider_1": 0.22, "raider_2": 0.30, "raider_3": 0.48, "raider_4": 0.34, "raider_5": 0.42}.get(id, 0.12), "ai_tick": 0.0, "weapon_range_multiplier": 1.0,
+		"ranged_damage_multiplier": 1.0, "close_damage_multiplier": 1.0,
+		"npc_id": id if team == "friendly" else "", "npc_name": {"lin_ce": "林策", "han_lie": "韩烈", "su_lan": "苏岚"}.get(id, ""),
+		"pressures": {"defense": 0.0, "attack": 0.0, "energy": 0.0, "cohesion": 0.0}, "pressure_initialized": false,
+		"team_state": {"mood": 0.0, "organization": 0.0},
+		"recent_damage_taken": 0.0, "energy_drain_rate": 0.0,
+		"last_attack_time": -999.0, "last_attack_target": "", "last_attacked_friendly_time": -999.0, "last_friendly_attack_time": -999.0,
+		"flash_factors": {}
+	}
+
+
+func _update_enemy_mode(delta: float) -> void:
+	enemy_spawner.update(self, delta)
+	return
+	if enemy_mode != "swarm":
+		return
+	swarm_spawn_clock -= delta
+	if swarm_spawn_clock > 0.0:
+		return
+	var active: int = _alive_enemy_kind("swarm")
+	if active >= SWARM_MAX:
+		swarm_spawn_clock = 1.0
+		return
+	var requested: int = _roll_swarm_batch_size()
+	var batch_size: int = mini(requested, SWARM_MAX - active)
+	# 编队越大，出现概率越低：1 艘为高频骚扰，5 艘为少见的高压增援。
+	var spawn_chance: float = 0.88 - float(batch_size - 1) * 0.16
+	if rng.randf() <= spawn_chance:
+		_spawn_swarm_cluster(batch_size)
+		swarm_spawn_clock = 2.8 + float(batch_size) * 0.65
+	else:
+		swarm_spawn_clock = 1.15
+
+
+func _roll_swarm_batch_size() -> int:
+	var roll := rng.randf()
+	if roll < 0.42:
+		return 1
+	if roll < 0.70:
+		return 2
+	if roll < 0.87:
+		return 3
+	if roll < 0.96:
+		return 4
+	return 5
+
+
+func _spawn_swarm_cluster(batch_size: int) -> void:
+	var anchor_ship := _random_alive_friendly()
+	if anchor_ship.is_empty():
+		return
+	var bearing := rng.randf_range(0.0, TAU)
+	var anchor: Vector2 = anchor_ship.pos + Vector2.RIGHT.rotated(bearing) * rng.randf_range(300.0, 420.0)
+	anchor = _nudge_outside_obstacles(anchor, 46.0)
+	for member in batch_size:
+		var offset := Vector2.RIGHT.rotated(rng.randf_range(0.0, TAU)) * rng.randf_range(12.0, 68.0)
+		ships.append(_make_swarm_enemy(_nudge_outside_obstacles(anchor + offset, 28.0)))
+	_add_log("蜂群增援：%d 艘敌人 B 在 %s 周边跃迁。" % [batch_size, String(anchor_ship.name)])
+
+
+func _make_swarm_enemy(position: Vector2) -> Dictionary:
+	swarm_serial += 1
+	var swarm := _make_ship("swarm_%03d" % swarm_serial, "敌B·蜂群 %02d" % swarm_serial, "enemy", position, rng.randf_range(-PI, PI), 118.0, 84.0, 0.92, {})
+	swarm.equipped_weapons = ["pulse_laser", "scatter_cannon"]
+	swarm.weapon_cooldowns = {"pulse_laser": rng.randf_range(0.0, 1.2), "scatter_cannon": rng.randf_range(0.0, 0.7)}
+	swarm.enemy_kind = "swarm"
+	swarm.enemy_value = 0.08
+	swarm.ai_tick = rng.randf_range(SWARM_AI_INTERVAL.x, SWARM_AI_INTERVAL.y)
+	swarm.weapon_range_multiplier = 0.85
+	swarm.ranged_damage_multiplier = 0.60
+	swarm.close_damage_multiplier = 0.80
+	_rebuild_combat_curve(swarm)
+	return swarm
+
+
+func _remove_enemy_kind(kind: String) -> void:
+	var remaining: Array[Dictionary] = []
+	for ship in ships:
+		if ship.team == "enemy" and String(ship.get("enemy_kind", "standard")) == kind:
+			continue
+		remaining.append(ship)
+	ships = remaining
+
+
+func _add_standard_enemy_roster() -> void:
+	if _alive_enemy_kind("standard") > 0:
+		return
+	ships.append_array([
+		_make_ship("raider_1", "Raider Vanguard", "enemy", Vector2(1870, 300), PI, 220.0, 91.0, 0.84, {}),
+		_make_ship("raider_2", "Raider Assault", "enemy", Vector2(1960, 520), PI, 214.0, 93.0, 0.84, {}),
+		_make_ship("raider_3", "Raider Gunship", "enemy", Vector2(1820, 750), PI, 210.0, 89.0, 0.82, {}),
+		_make_ship("raider_4", "Raider Guard", "enemy", Vector2(1980, 980), PI, 220.0, 94.0, 0.84, {}),
+		_make_ship("raider_5", "Raider Suppressor", "enemy", Vector2(1840, 1200), PI, 214.0, 88.0, 0.80, {})
+	])
+	for index in ships.size():
+		var ship: Dictionary = ships[index]
+		if ship.team == "enemy" and String(ship.get("enemy_kind", "standard")) == "standard":
+			_rebuild_combat_curve(ship)
+			ships[index] = ship
+
+
+func _random_alive_friendly() -> Dictionary:
+	var candidates: Array[Dictionary] = []
+	for ship in ships:
+		if ship.alive and ship.team == "friendly":
+			candidates.append(ship)
+	return {} if candidates.is_empty() else candidates[rng.randi_range(0, candidates.size() - 1)]
+
+
+func _nudge_outside_obstacles(point: Vector2, padding: float) -> Vector2:
+	var adjusted := point
+	for obstacle in OBSTACLES:
+		var offset: Vector2 = adjusted - obstacle.pos
+		var safe_radius: float = float(obstacle.radius) + padding
+		if offset.length() < safe_radius:
+			adjusted = obstacle.pos + (offset.normalized() if offset.length() > 1.0 else Vector2.RIGHT) * safe_radius
+	return adjusted
+
+
+func _refresh_autonomous_intents() -> void:
+	for index in ships.size():
+		var ship: Dictionary = ships[index]
+		if not ship.alive:
+			continue
+		ship.gear_lock = maxf(0.0, float(ship.gear_lock) - 0.85)
+		if ship.team == "friendly":
+			_choose_npc_intent(ship)
+		elif ship.team == "enemy":
+			if String(ship.get("enemy_kind", "standard")) == "swarm":
+				ship.ai_tick = float(ship.get("ai_tick", 0.0)) - 0.85
+				if float(ship.ai_tick) <= 0.0:
+					_choose_enemy_intent(ship)
+					ship.ai_tick = rng.randf_range(SWARM_AI_INTERVAL.x, SWARM_AI_INTERVAL.y)
+			else:
+				_choose_enemy_intent(ship)
+		ships[index] = ship
+
+
+func _choose_npc_intent(ship: Dictionary) -> void:
+	var target := _nearest_enemy(ship)
+	if target.is_empty():
+		return
+	var prior_intent: String = String(ship.intent)
+	var range_data: Dictionary = _range_assessment(ship, target)
+	var combat_pressure: Dictionary = ship.get("pressures", {}) if bool(ship.get("pressure_initialized", false)) else _combat_pressure(ship, target)
+	var metrics: Dictionary = ship.get("decision_metrics", {})
+	ship.preferred_range = float(range_data.get("preferred_range", 330.0))
+	ship.charge_range = float(range_data.get("charge_range", 150.0))
+	var decision: Dictionary = tactical_ai.choose_friendly({
+		"ship": ship, "target": target, "ally": _lowest_hull_ally(ship),
+		"has_formation_leader": not _formation_leader(ship).is_empty(), "range_data": range_data,
+		"nearby_enemy_count": _nearby_count(ship, "enemy", 520.0),
+		"nearby_ally_count": _nearby_count(ship, "friendly", 520.0),
+		"defense_pressure": float(combat_pressure.defense), "attack_pressure": float(combat_pressure.attack),
+		"team_state": _received_team_state(ship), "metrics": metrics,
+		"command_intent": String(ship.get("command_intent", ""))
+	})
+	ship.intent = decision.intent
+	ship.decision = "%s：%s" % [INTENT_NAMES[ship.intent], decision.reason]
+	var command_intent: String = String(ship.get("command_intent", ""))
+	var command_bias: float = float(ship.get("command_bias", 0.0))
+	if not command_intent.is_empty() and command_bias > 0.0 and rng.randf() < command_bias:
+		ship.intent = command_intent
+		ship.decision = "玩家偏好 %.0f%%：%s；AI 仍保留改判空间" % [command_bias * 100.0, INTENT_NAMES[command_intent]]
+	if prior_intent != String(ship.intent):
+		_mark_flash(ship, "intent")
+		_mark_flash(ship, _factor_for_intent(String(ship.intent)))
+	if ship.gear_lock <= 0.0:
+		ship.gear = _recommended_gear(String(ship.intent), float(metrics.get("aggression_drive", float(ship.personality.get("aggression", 0.5)))), float(metrics.get("energy_pressure", 0.0)))
+
+
+func _update_command_preferences(delta: float) -> void:
+	for index in ships.size():
+		var ship: Dictionary = ships[index]
+		if ship.team != "friendly":
+			continue
+		var remaining: float = maxf(0.0, float(ship.get("command_time", 0.0)) - delta)
+		ship.command_time = remaining
+		if remaining <= 0.0:
+			ship.command_intent = ""
+			ship.command_bias = 0.0
+			ship.command_strength = 1.0
+		else:
+			var normalized: float = remaining / 12.0
+			# 四分之一圆曲线：初始 100%，越接近结束越自然地退回自主判断。
+			ship.command_bias = float(ship.get("command_strength", 1.0)) * sin(normalized * PI * 0.5)
+		ships[index] = ship
+
+
+func _choose_enemy_intent(ship: Dictionary) -> void:
+	var target := _nearest_enemy(ship)
+	if target.is_empty():
+		return
+	var range_data: Dictionary = _range_assessment(ship, target)
+	ship.preferred_range = float(range_data.get("preferred_range", 330.0))
+	ship.charge_range = float(range_data.get("charge_range", 150.0))
+	ship.intent = tactical_ai.choose_enemy(ship, target)
+	ship.gear = _recommended_gear(String(ship.intent))
+	ship.decision = "敌方自主：%s" % INTENT_NAMES[ship.intent]
+
+
+func _recommended_gear(intent: String, aggression_drive: float = 0.5, energy_pressure: float = 0.0) -> int:
+	if energy_pressure > 0.72:
+		return 0
+	match intent:
+		"charge": return 2 if aggression_drive > 0.42 else 1
+		"evade": return 2 if aggression_drive < 0.66 else 1
+		"flank", "wander": return 2 if aggression_drive > 0.78 else 1
+		"support": return 1
+		_: return 1
+
+
+func _update_pressure_telemetry(ship: Dictionary, target: Dictionary, delta: float) -> void:
+	if ship.team != "friendly":
+		return
+	var combat_pressure: Dictionary = _combat_pressure(ship, target)
+	var energy_pressure: float = clampf((_energy_reserve(ship) + 18.0 - float(ship.energy)) / maxf(1.0, float(ship.energy_max)), 0.0, 1.0)
+	var closest_ally: float = INF
+	for ally in ships:
+		if ally.alive and ally.team == "friendly" and ally.id != ship.id:
+			closest_ally = minf(closest_ally, ship.pos.distance_to(ally.pos))
+	var cohesion_pressure: float = clampf((closest_ally - 180.0) / 560.0, 0.0, 1.0)
+	var metrics: Dictionary = _build_decision_metrics(ship, target, combat_pressure, energy_pressure, cohesion_pressure)
+	var previous: Dictionary = ship.get("pressures", {})
+	ship.pressures = {
+		"defense": _smooth_pressure(float(previous.get("defense", 0.0)), float(metrics.defense_pressure), delta),
+		"attack": _smooth_pressure(float(previous.get("attack", 0.0)), float(metrics.attack_pressure), delta),
+		"energy": _smooth_pressure(float(previous.get("energy", 0.0)), float(metrics.energy_pressure), delta),
+		"cohesion": _smooth_pressure(float(previous.get("cohesion", 0.0)), cohesion_pressure, delta)
+	}
+	ship.decision_metrics = metrics
+	ship.pressure_initialized = true
+
+
+func _build_decision_metrics(ship: Dictionary, target: Dictionary, combat_pressure: Dictionary, base_energy_pressure: float, team_distance_pressure: float) -> Dictionary:
+	var hull_ratio: float = float(ship.hull) / maxf(1.0, float(ship.hull_max))
+	var target_hull_ratio: float = 1.0 if target.is_empty() else float(target.hull) / maxf(1.0, float(target.hull_max))
+	var distance: float = INF if target.is_empty() else ship.pos.distance_to(target.pos)
+	var own_peak: float = maxf(0.01, float(ship.get("combat_curve", {}).get("peak_value", 1.0)))
+	var enemy_peak: float = 1.0 if target.is_empty() else maxf(0.01, float(target.get("combat_curve", {}).get("peak_value", 1.0)))
+	var weapon_advantage: float = 0.0 if target.is_empty() else clampf((_curve_value(ship, distance) / own_peak - _curve_value(target, distance) / enemy_peak + 1.0) * 0.5, 0.0, 1.0)
+	var friendly_attacks := 0
+	if not target.is_empty():
+		for ally in ships:
+			if ally.alive and ally.team == ship.team and String(ally.get("last_target", "")) == String(target.id) and sim_time - float(ally.get("last_attack_time", -999.0)) < 2.5:
+				friendly_attacks += 1
+	var friendly_attack_score: float = clampf(float(friendly_attacks) / 3.0, 0.0, 1.0)
+	var skill_values: Dictionary = _skill_readiness(ship)
+	var hull_advantage: float = clampf((hull_ratio - target_hull_ratio + 1.0) * 0.5, 0.0, 1.0)
+	var attack_pressure: float = clampf(weapon_advantage * 0.38 + float(skill_values.attack) * 0.18 + friendly_attack_score * 0.24 + hull_advantage * 0.20, 0.0, 1.0)
+	var recent_damage_ratio: float = clampf(float(ship.get("recent_damage_taken", 0.0)) / maxf(1.0, float(ship.hull_max) * 0.32), 0.0, 1.0)
+	var defense_pressure: float = clampf(float(combat_pressure.defense) * 0.48 + float(skill_values.defense_gap) * 0.14 + (1.0 - hull_ratio) * 0.20 + recent_damage_ratio * 0.18, 0.0, 1.0)
+	var personality: Dictionary = ship.get("personality", {})
+	var cautiousness: float = float(personality.get("prudence", 0.5))
+	var drain_horizon: float = lerpf(3.2, 6.5, cautiousness)
+	var estimated_cost: float = float(ship.get("energy_drain_rate", 0.0)) * drain_horizon
+	var energy_remaining_score: float = clampf((float(ship.energy) - estimated_cost) / maxf(1.0, float(ship.energy_max)), 0.0, 1.0)
+	var energy_pressure: float = clampf(base_energy_pressure * 0.45 + (1.0 - energy_remaining_score) * 0.55, 0.0, 1.0)
+	var command_strength: float = float(ship.get("command_bias", 0.0))
+	var aggression_drive: float = clampf(float(personality.get("aggression", 0.5)) + (attack_pressure - defense_pressure) * 0.42 + float(skill_values.general) * 0.16 - energy_pressure * 0.26 - team_distance_pressure * 0.14 + command_strength * 0.12, 0.0, 1.0)
+	return {
+		"attack_pressure": attack_pressure, "defense_pressure": defense_pressure, "energy_pressure": energy_pressure,
+		"skill_pressure": float(skill_values.pressure), "skill_advantage": float(skill_values.general),
+		"team_distance_pressure": team_distance_pressure, "command_strength": command_strength,
+		"aggression_drive": aggression_drive, "weapon_advantage": weapon_advantage,
+		"friendly_attacks": friendly_attack_score, "hull_advantage": hull_advantage
+	}
+
+
+func _skill_readiness(ship: Dictionary) -> Dictionary:
+	var equipped: Array = ship.get("equipped_skills", [])
+	if equipped.is_empty():
+		return {"general": 0.0, "attack": 0.0, "defense_gap": 0.45, "pressure": 0.45}
+	var ready := 0.0
+	var blocked := 0.0
+	var attack_ready := 0.0
+	var defense_ready := 0.0
+	for skill_id_variant in equipped:
+		var skill_id: String = String(skill_id_variant)
+		var state: Dictionary = ship.skill_states.get(skill_id, {})
+		var spec: Dictionary = SkillCatalogClass.get_spec(skill_id)
+		var usable: bool = float(state.get("cooldown", 0.0)) <= 0.0 and float(state.get("active_remaining", 0.0)) <= 0.0 and float(ship.energy) >= float(spec.energy) + _energy_reserve(ship)
+		if usable:
+			ready += 1.0
+			if skill_id == "defense": defense_ready += 1.0
+			else: attack_ready += 1.0
+		else:
+			blocked += 1.0
+	var count: float = float(equipped.size())
+	var general: float = clampf((ready - blocked * 0.55) / count, -0.55, 1.0)
+	return {"general": general, "attack": attack_ready / count, "defense_gap": 1.0 - defense_ready / count, "pressure": clampf(blocked / count, 0.0, 1.0)}
+
+
+func _update_team_state(ship: Dictionary, delta: float) -> void:
+	if ship.team != "friendly":
+		return
+	var pressures: Dictionary = ship.get("pressures", {})
+	# 心情轴：攻击窗口带来乐观；防御和能量压力带来悲观。
+	var mood_target: float = clampf(float(pressures.get("attack", 0.0)) - float(pressures.get("defense", 0.0)) - float(pressures.get("energy", 0.0)) * 0.65, -1.0, 1.0)
+	# 组织轴只读当前行动：正为配合，负为压制/独立执行。
+	var organization_target := 0.0
+	match String(ship.intent):
+		"formation", "follow", "support": organization_target = 0.75
+		"evade": organization_target = 0.35
+		"charge": organization_target = -0.20
+		"flank", "wander": organization_target = -0.72
+	var previous: Dictionary = ship.get("team_state", {})
+	var smoothing: float = 1.0 - exp(-1.25 * delta)
+	ship.team_state = {
+		"mood": lerpf(float(previous.get("mood", 0.0)), mood_target, smoothing),
+		"organization": lerpf(float(previous.get("organization", 0.0)), organization_target, smoothing)
+	}
+
+
+func _received_team_state(ship: Dictionary) -> Dictionary:
+	var weighted := Vector2.ZERO
+	var weight_sum := 0.0
+	for ally in ships:
+		if not ally.alive or ally.team != "friendly" or ally.id == ship.id:
+			continue
+		var distance: float = ship.pos.distance_to(ally.pos)
+		var weight: float = exp(-pow(distance / 560.0, 2.0))
+		var state: Dictionary = ally.get("team_state", {})
+		weighted += Vector2(float(state.get("mood", 0.0)), float(state.get("organization", 0.0))) * weight
+		weight_sum += weight
+	if weight_sum <= 0.001:
+		return {"mood": 0.0, "organization": 0.0}
+	return {"mood": weighted.x / weight_sum, "organization": weighted.y / weight_sum}
+
+
+func _smooth_pressure(previous: float, target: float, delta: float) -> float:
+	# 压力上升快以便及时反应；解除威胁后缓慢回落，避免单位在临界距离反复跳变。
+	var rate: float = 3.2 if target > previous else 0.85
+	return lerpf(previous, target, 1.0 - exp(-rate * delta))
+
+
+func _combat_pressure(ship: Dictionary, target: Dictionary) -> Dictionary:
+	var hull_loss: float = 1.0 - float(ship.hull) / maxf(1.0, float(ship.hull_max))
+	var incoming_sum := 0.0
+	var threatening_enemies := 0
+	for enemy in ships:
+		if not enemy.alive or enemy.team == ship.team or not _has_clear_line(enemy.pos, ship.pos):
+			continue
+		var distance: float = enemy.pos.distance_to(ship.pos)
+		var enemy_peak: float = maxf(0.01, float(enemy.get("combat_curve", {}).get("peak_value", 1.0)))
+		var normalized_output: float = clampf(_curve_value(enemy, distance) / enemy_peak, 0.0, 1.0)
+		if normalized_output <= 0.01:
+			continue
+		incoming_sum += normalized_output
+		threatening_enemies += 1
+	# 所有实际可命中的敌人用饱和曲线合并；不再额外叠加人数项，避免对同一威胁重复计数。
+	var combined_enemy_threat: float = 1.0 - exp(-incoming_sum * 0.45)
+	var defense_pressure: float = minf(0.96, hull_loss * 0.38 + combined_enemy_threat * 0.62)
+	var attack_pressure := 0.0
+	if not target.is_empty() and _has_clear_line(ship.pos, target.pos):
+		var target_distance: float = ship.pos.distance_to(target.pos)
+		var own_peak: float = maxf(0.01, float(ship.get("combat_curve", {}).get("peak_value", 1.0)))
+		var output_window: float = clampf(_curve_value(ship, target_distance) / own_peak, 0.0, 1.0)
+		var target_damage: float = 1.0 - float(target.hull) / maxf(1.0, float(target.hull_max))
+		var superiority: float = clampf(float(_nearby_count(ship, ship.team, 520.0) - _nearby_count(ship, target.team, 520.0)) / 4.0, 0.0, 1.0)
+		attack_pressure = minf(0.96, output_window * 0.70 + target_damage * 0.20 + superiority * 0.10)
+	return {"defense": defense_pressure, "attack": attack_pressure, "threatening_enemies": threatening_enemies}
+
+
+func _mark_flash(ship: Dictionary, factor: String) -> void:
+	var flashes: Dictionary = ship.get("flash_factors", {})
+	flashes[factor] = 0.95
+	ship.flash_factors = flashes
+
+
+func _factor_for_intent(intent: String) -> String:
+	match intent:
+		"evade": return "defense"
+		"support", "formation", "follow": return "cohesion"
+		"charge", "flank", "wander": return "attack"
+		_: return "energy"
+
+
+func _update_energy_mode(ship: Dictionary) -> void:
+	energy_system.update_mode(ship)
+	return
+	var ratio: float = float(ship.energy) / maxf(1.0, float(ship.energy_max))
+	var traits: Dictionary = ship.get("personality", {})
+	var prudence: float = float(traits.get("prudence", 0.50))
+	var aggression: float = float(traits.get("aggression", 0.50))
+	var recovery_threshold: float = lerpf(0.18, 0.38, prudence)
+	if String(ship.intent) in ["charge", "flank"]:
+		recovery_threshold -= aggression * 0.07
+	if ratio < recovery_threshold:
+		ship.energy_mode = "conserve"
+		if ship.team == "friendly" and String(ship.intent) in ["charge", "flank"]:
+			ship.intent = "formation"
+			ship.decision = "能量紧张：停止强攻并回收能量"
+			_mark_flash(ship, "intent")
+			_mark_flash(ship, "energy")
+	elif ratio > lerpf(0.64, 0.48, aggression) and String(ship.intent) in ["charge", "flank"]:
+		ship.energy_mode = "commit"
+	else:
+		ship.energy_mode = "balanced"
+
+
+func _energy_reserve(ship: Dictionary) -> float:
+	return energy_system.reserve(ship)
+	if ship.team != "friendly":
+		return 8.0
+	var traits: Dictionary = ship.get("personality", {})
+	var prudence: float = float(traits.get("prudence", 0.50))
+	var aggression: float = float(traits.get("aggression", 0.50))
+	var coordination: float = float(traits.get("coordination", 0.50))
+	var reserve: float = 30.0 + prudence * 20.0 - aggression * 10.0
+	if String(ship.intent) in ["formation", "follow"]:
+		reserve += coordination * 8.0
+	elif String(ship.intent) in ["evade", "support"]:
+		reserve += 8.0 + prudence * 8.0
+	match String(ship.energy_mode):
+		"conserve": return reserve + 18.0
+		"commit": return maxf(14.0, reserve - 15.0)
+		_: return reserve
+
+
+func _rebuild_combat_curve(ship: Dictionary) -> void:
+	combat_system.rebuild_combat_curve(ship)
+
+
+func _weapon_range(ship: Dictionary, spec: Dictionary) -> float:
+	return combat_system.weapon_range(ship, spec)
+
+
+func _weapon_accuracy(ship: Dictionary, spec: Dictionary, distance: float) -> float:
+	return combat_system.weapon_accuracy(ship, spec, distance)
+
+
+func _weapon_expected_output(ship: Dictionary, spec: Dictionary, distance: float) -> float:
+	return combat_system.weapon_expected_output(ship, spec, distance)
+
+
+func _weapon_damage(ship: Dictionary, spec: Dictionary) -> float:
+	return combat_system.weapon_damage(ship, spec)
+
+
+func _curve_value(ship: Dictionary, distance: float) -> float:
+	return combat_system.curve_value(ship, distance)
+
+
+func _range_assessment(ship: Dictionary, target: Dictionary) -> Dictionary:
+	var cautiousness: float = float(ship.get("personality", {}).get("prudence", 0.50))
+	var own_curve: Dictionary = ship.get("combat_curve", {})
+	var target_curve: Dictionary = target.get("combat_curve", {})
+	var max_range: float = maxf(float(own_curve.get("max_range", 0.0)), float(target_curve.get("max_range", 0.0)))
+	var best_score := -INF
+	var preferred_range: float = float(own_curve.get("peak_range", 220.0))
+	for distance_index in range(int(ceil(max_range / 25.0)) + 1):
+		var distance: float = distance_index * 25.0
+		var own_value: float = _curve_value(ship, distance)
+		if own_value <= 0.01:
+			continue
+		var enemy_value: float = _curve_value(target, distance)
+		var score: float = own_value - enemy_value * lerpf(0.55, 1.35, cautiousness)
+		if score > best_score:
+			best_score = score
+			preferred_range = distance
+	var current_distance: float = ship.pos.distance_to(target.pos)
+	var own_now: float = _curve_value(ship, current_distance)
+	var enemy_now: float = _curve_value(target, current_distance)
+	var normalization: float = maxf(0.01, float(own_curve.get("peak_value", 1.0)) + float(target_curve.get("peak_value", 1.0)))
+	return {
+		"preferred_range": preferred_range,
+		"charge_range": float(own_curve.get("peak_range", 150.0)),
+		"own_now": own_now, "enemy_now": enemy_now,
+		"advantage": clampf((own_now - enemy_now) / normalization, -1.0, 1.0)
+	}
+
+
+func _update_skills(delta: float) -> void:
+	for index in ships.size():
+		var ship: Dictionary = ships[index]
+		if ship.team != "friendly" or not ship.alive:
+			continue
+		var states: Dictionary = ship.skill_states
+		var curve_changed := false
+		for skill_id_variant in SkillCatalogClass.ids():
+			var skill_id: String = String(skill_id_variant)
+			var state: Dictionary = states.get(skill_id, {"cooldown": 0.0, "active_remaining": 0.0})
+			var was_active: bool = float(state.active_remaining) > 0.0
+			state.cooldown = maxf(0.0, float(state.cooldown) - delta)
+			state.active_remaining = maxf(0.0, float(state.active_remaining) - delta)
+			if was_active != (float(state.active_remaining) > 0.0):
+				curve_changed = true
+			states[skill_id] = state
+		var flashes: Dictionary = ship.get("flash_factors", {})
+		for factor_variant in flashes.keys():
+			var factor: String = String(factor_variant)
+			flashes[factor] = maxf(0.0, float(flashes[factor]) - delta)
+		ship.flash_factors = flashes
+		ship.skill_states = states
+		if curve_changed:
+			_rebuild_combat_curve(ship)
+		ships[index] = ship
+
+
+func _try_auto_skills() -> void:
+	for index in ships.size():
+		var ship: Dictionary = ships[index]
+		if ship.team != "friendly" or not ship.alive:
+			continue
+		var target: Dictionary = _nearest_enemy(ship)
+		if target.is_empty():
+			continue
+		var combat_pressure: Dictionary = ship.get("pressures", {}) if bool(ship.get("pressure_initialized", false)) else _combat_pressure(ship, target)
+		var defense_pressure: float = float(combat_pressure.defense)
+		var attack_window: float = float(combat_pressure.attack)
+		var released: Array[String] = []
+		for attempt in 3:
+			var chosen: String = skill_decider.choose(ship, target, defense_pressure, attack_window, sim_time)
+			if chosen.is_empty():
+				break
+			var spec: Dictionary = SkillCatalogClass.get_spec(chosen)
+			if float(ship.energy) < float(spec.energy) + _energy_reserve(ship):
+				ship.skill_reason = "保留能量，暂缓%s" % String(spec.name)
+				break
+			var state: Dictionary = ship.skill_states.get(chosen, {})
+			state.cooldown = float(spec.cooldown)
+			state.active_remaining = float(spec.duration)
+			ship.skill_states[chosen] = state
+			ship.energy -= float(spec.energy)
+			_rebuild_combat_curve(ship)
+			released.append(String(spec.name))
+			_mark_flash(ship, "skill")
+			_mark_flash(ship, "defense" if chosen == "defense" else "attack")
+		if not released.is_empty():
+			ship.skill_reason = "释放 " + " + ".join(released)
+			_add_log("%s：%s" % [ship.name, ship.skill_reason])
+		ships[index] = ship
+
+
+func _skill_active(ship: Dictionary, skill_id: String) -> bool:
+	var state: Dictionary = ship.get("skill_states", {}).get(skill_id, {})
+	return float(state.get("active_remaining", 0.0)) > 0.0
+
+
+func _desired_position(ship: Dictionary, target: Dictionary) -> Vector2:
+	var route := _route_anchor(ship)
+	var tactical_goal: Vector2 = route.anchor
+	if String(ship.intent) == "formation":
+		tactical_goal = _formation_anchor(ship, target, route)
+	elif not target.is_empty():
+		var to_target: Vector2 = target.pos - ship.pos
+		var distance: float = maxf(1.0, to_target.length())
+		var away: Vector2 = -to_target.normalized()
+		var lateral: Vector2 = Vector2(-away.y, away.x) * float(ship.flank_side)
+		match String(ship.intent):
+			"follow":
+				tactical_goal = route.anchor + away * 100.0
+			"wander":
+				var own_range: float = float(ship.get("combat_curve", {}).get("max_range", 330.0))
+				var enemy_range: float = float(target.get("combat_curve", {}).get("max_range", 330.0))
+				# 在己方有效射程内选择最远位置；若射程有优势，优先站在敌方射程之外。
+				var desired_wander_range: float = minf(own_range * 0.94, maxf(own_range * 0.72, enemy_range + 44.0))
+				var range_error: float = distance - desired_wander_range
+				tactical_goal = ship.pos + to_target.normalized() * range_error + lateral * 150.0 + route.forward * 55.0
+			"charge":
+				# 冲锋优先进入武器曲线的高效范围，而不是固定贴近目标。
+				tactical_goal = target.pos + away * float(ship.get("charge_range", 150.0))
+			"flank":
+				tactical_goal = _flank_goal(ship, target)
+			"support":
+				var ally := _lowest_hull_ally(ship)
+				if not ally.is_empty():
+					tactical_goal = ally.pos + (ally.pos - target.pos).normalized() * 90.0
+			"evade":
+				var retreat_enemy_range: float = float(target.get("combat_curve", {}).get("max_range", 330.0))
+				var retreat_range: float = retreat_enemy_range + 54.0
+				# 离开敌方射程即完成撤离；之后保持横移，不会无止境逃离战场。
+				tactical_goal = ship.pos + lateral * 80.0 if distance >= retreat_range else target.pos + away * retreat_range + lateral * 90.0
+	return _apply_navigation_bias(ship, tactical_goal, route.anchor)
+
+
+func _flank_goal(ship: Dictionary, target: Dictionary) -> Vector2:
+	var friendly_center: Vector2 = _friendly_center()
+	var approach_line: Vector2 = (target.pos - friendly_center).normalized()
+	if approach_line.length_squared() < 0.01:
+		approach_line = Vector2.RIGHT
+	var flank_direction: Vector2 = Vector2(-approach_line.y, approach_line.x) * float(ship.flank_side)
+	# 与主力舰队形成夹角；距离故意拉大，让包抄更像赶赴侧翼而非原地绕圈。
+	var goal: Vector2 = target.pos + flank_direction * 410.0 - approach_line * 85.0
+	# 敌群会把包抄航线向外推开。仅对靠近航线的敌人施加偏移，避免远方敌人干扰赶路。
+	var route_vector: Vector2 = goal - ship.pos
+	var route_length_sq: float = maxf(1.0, route_vector.length_squared())
+	for enemy in ships:
+		if not enemy.alive or enemy.team == ship.team:
+			continue
+		var projection: float = clampf((enemy.pos - ship.pos).dot(route_vector) / route_length_sq, 0.0, 1.0)
+		var closest: Vector2 = ship.pos.lerp(goal, projection)
+		var clearance: float = closest.distance_to(enemy.pos)
+		if clearance >= 310.0:
+			continue
+		var from_enemy: Vector2 = closest - enemy.pos
+		var push: Vector2 = from_enemy.normalized() if from_enemy.length_squared() > 1.0 else flank_direction
+		goal += push * (310.0 - clearance) * 1.35 + flank_direction * 48.0
+	return goal
+
+
+func _apply_navigation_bias(ship: Dictionary, tactical_goal: Vector2, navigation_point: Vector2) -> Vector2:
+	if waypoints.is_empty():
+		return tactical_goal
+	# RTS 式软命令：不取消局部战术，只将其期望移动方向向当前导航点偏转。
+	var base_weight: float = {
+		"formation": 0.92, "follow": 0.98, "wander": 0.78,
+		"support": 0.70, "evade": 0.50, "flank": 0.56, "charge": 0.34
+	}.get(String(ship.intent), 0.55)
+	var discipline: float = float(ship.personality.get("discipline", 0.5)) if ship.team == "friendly" else 0.50
+	var weight: float = base_weight * lerpf(0.78, 1.0, discipline)
+	var tactical_vector: Vector2 = tactical_goal - ship.pos
+	var navigation_vector: Vector2 = navigation_point - ship.pos
+	var navigation_goal: Vector2 = ship.pos + tactical_vector * (1.0 - weight) + navigation_vector * weight
+	return _apply_cohesion_pressure(ship, navigation_goal)
+
+
+func _apply_cohesion_pressure(ship: Dictionary, goal: Vector2) -> Vector2:
+	if ship.team != "friendly":
+		return goal
+	# 多目标势场：远离的队友以指数增长的权重拉近；近距离队友提供“已有人照应”的减压。
+	var action_weight: float = {
+		"formation": 0.92, "follow": 0.80, "wander": 0.58,
+		"support": 0.48, "evade": 0.28, "flank": 0.12, "charge": 0.34
+	}.get(String(ship.intent), 0.50)
+	if ship.team == "friendly" and String(ship.intent) == "charge":
+		# 冲锋舰可领先打开突破口，但距离舰队越远，纪律越高的 NPC 越会受到回拉。
+		action_weight = lerpf(0.24, 0.48, float(ship.personality.get("discipline", 0.50)))
+	var pull_vector: Vector2 = Vector2.ZERO
+	var far_pressure: float = 0.0
+	var nearby_relief: float = 0.0
+	for ally in ships:
+		if not ally.alive or ally.team != "friendly" or ally.id == ship.id:
+			continue
+		var offset: Vector2 = ally.pos - ship.pos
+		var distance: float = maxf(1.0, offset.length())
+		var far_ratio: float = clampf((distance - 210.0) / 620.0, 0.0, 1.0)
+		var pull: float = pow(far_ratio, 2.25)
+		pull_vector += offset.normalized() * pull
+		far_pressure += pull
+		nearby_relief = maxf(nearby_relief, exp(-pow(distance / 175.0, 2.0)))
+	if pull_vector.length_squared() < 0.001:
+		return goal
+	var combined_pressure: float = 1.0 - exp(-far_pressure)
+	combined_pressure *= lerpf(1.0, 0.34, nearby_relief)
+	var cohesion_offset: Vector2 = pull_vector.normalized() * 260.0 * action_weight * combined_pressure
+	return goal + cohesion_offset
+
+
+func _formation_anchor(ship: Dictionary, target: Dictionary, route: Dictionary) -> Vector2:
+	var leader := _formation_leader(ship)
+	if not leader.is_empty():
+		var forward := Vector2.RIGHT.rotated(float(leader.heading))
+		var side := Vector2(-forward.y, forward.x) * float(ship.flank_side)
+		var discipline: float = float(ship.personality.get("discipline", 0.5))
+		var spacing := lerpf(145.0, 78.0, discipline)
+		return leader.pos - forward * spacing + side * spacing * 0.52
+	if not waypoints.is_empty():
+		return route.anchor
+	if not target.is_empty():
+		# 没有手动路径时，队形领舰以最近敌人的共同远程交战点为目标。
+		var away: Vector2 = (ship.pos - target.pos).normalized()
+		return target.pos + away * 370.0
+	return _friendly_center() + Vector2.RIGHT * 120.0
+
+
+func _formation_leader(ship: Dictionary) -> Dictionary:
+	var result: Dictionary = {}
+	var best_score := -INF
+	var own_rank: int = int(ship.get("formation_rank", 99))
+	for other in ships:
+		if not other.alive or other.team != "friendly" or other.id == ship.id:
+			continue
+		if int(other.get("formation_rank", 99)) >= own_rank:
+			continue # 只跟随编队序列中更靠前的舰船，避免互相追逐形成循环。
+		var distance: float = ship.pos.distance_to(other.pos)
+		if distance > 680.0:
+			continue
+		var intent_bonus: float = {
+			"formation": 220.0, "follow": 180.0, "charge": 120.0, "wander": 65.0
+		}.get(String(other.intent), 0.0)
+		var score := intent_bonus - distance
+		if score > best_score:
+			best_score = score
+			result = other
+	return result
+
+
+func _update_route_progress(ship: Dictionary) -> void:
+	if waypoints.is_empty():
+		ship.route_index = 0
+		return
+	var route_index := clampi(int(ship.route_index), 0, waypoints.size() - 1)
+	# 到达当前点后只向前推进，已经完成的点不会被“最近点”算法重新选中。
+	while route_index < waypoints.size() - 1 and ship.pos.distance_to(waypoints[route_index]) < 96.0:
+		route_index += 1
+	ship.route_index = route_index
+
+
+func _route_anchor(ship: Dictionary) -> Dictionary:
+	if waypoints.is_empty():
+		return {"anchor": _friendly_center() + Vector2.RIGHT * 420.0, "forward": Vector2.RIGHT}
+	var current := clampi(int(ship.route_index), 0, waypoints.size() - 1)
+	var next := mini(current + 1, waypoints.size() - 1)
+	var forward := (waypoints[next] - waypoints[current]).normalized()
+	if forward.length_squared() < 0.01:
+		forward = Vector2.RIGHT
+	return {"anchor": waypoints[current], "forward": forward}
+
+
+func _steer_ship(ship: Dictionary, desired_position: Vector2, delta: float) -> void:
+	ShipSteeringClass.step(ship, desired_position, delta, GEAR_SPEED, OBSTACLES)
+
+
+func _world_to_screen(world_position: Vector2) -> Vector2:
+	return WORLD.get_center() + (world_position - camera_center) * map_zoom
+
+
+func _screen_to_world(screen_position: Vector2) -> Vector2:
+	return camera_center + (screen_position - WORLD.get_center()) / map_zoom
+
+
+func _clamp_camera() -> void:
+	# 深空战场没有逻辑地图边界；镜头可以自由平移。
+	pass
+
+
+func _ship_at_screen(screen_point: Vector2, required_team: String = "") -> Dictionary:
+	var result: Dictionary = {}
+	var best_distance := 22.0
+	for ship in ships:
+		if not ship.alive or (not required_team.is_empty() and ship.team != required_team):
+			continue
+		var distance: float = screen_point.distance_to(_world_to_screen(ship.pos))
+		if distance <= best_distance:
+			best_distance = distance
+			result = ship
+	return result
+
+
+func _set_selection(ship_ids: Array[String]) -> void:
+	selected_ship_ids.clear()
+	selected_ship_ids.assign(ship_ids)
+	selected_ship_id = selected_ship_ids[0] if not selected_ship_ids.is_empty() else ""
+	selected_enemy_id = ""
+	selected_enemy_ids.clear()
+
+
+func _select_ships_in_rect(rect: Rect2) -> void:
+	var friendlies: Array[String] = []
+	var enemies: Array[String] = []
+	for ship in ships:
+		if not ship.alive or not rect.has_point(_world_to_screen(ship.pos)):
+			continue
+		if ship.team == "friendly":
+			friendlies.append(String(ship.id))
+		else:
+			enemies.append(String(ship.id))
+	selected_ship_ids.clear()
+	selected_ship_ids.assign(friendlies)
+	selected_ship_id = friendlies[0] if not friendlies.is_empty() else ""
+	selected_enemy_ids.clear()
+	selected_enemy_ids.assign(enemies)
+	selected_enemy_id = enemies[0] if not enemies.is_empty() else ""
+	if not friendlies.is_empty() or not enemies.is_empty():
+		_add_log("框选：%d 友军，%d 敌军。" % [friendlies.size(), enemies.size()])
+
+
+func _normalized_rect(start: Vector2, finish: Vector2) -> Rect2:
+	return Rect2(start.min(finish), (finish - start).abs())
+
+
+func _waypoint_at_screen(screen_point: Vector2) -> int:
+	for index in waypoints.size():
+		if screen_point.distance_to(_world_to_screen(waypoints[index])) <= 13.0:
+			return index
+	return -1
+
+
+func _remove_waypoint(index: int) -> void:
+	if index < 0 or index >= waypoints.size():
+		return
+	waypoints.remove_at(index)
+	for ship_index in ships.size():
+		var ship: Dictionary = ships[ship_index]
+		ship.route_index = clampi(int(ship.route_index), 0, maxi(0, waypoints.size() - 1))
+		ships[ship_index] = ship
+	_add_log("已删除路径点。")
+
+
+func _try_fire_weapons(source_index: int, target: Dictionary) -> void:
+	var source: Dictionary = ships[source_index]
+	if not source.alive:
+		return
+	var reserve: float = _energy_reserve(source)
+	var weapon_cooldowns: Dictionary = source.get("weapon_cooldowns", {})
+	for weapon_id_variant in source.get("equipped_weapons", []):
+		var weapon_id: String = String(weapon_id_variant)
+		var spec: Dictionary = WeaponCatalogClass.get_spec(weapon_id)
+		var weapon_target: Dictionary = _most_threatening_target_for_weapon(source, spec)
+		if weapon_target.is_empty():
+			continue
+		var distance: float = source.pos.distance_to(weapon_target.pos)
+		if float(weapon_cooldowns.get(weapon_id, 0.0)) > 0.0 or distance > _weapon_range(source, spec):
+			continue
+		if float(source.energy) < float(spec.energy) + reserve:
+			continue
+		weapon_cooldowns[weapon_id] = float(spec.cooldown)
+		source.energy -= float(spec.energy)
+		var trace_time: float = 0.32 if float(spec.range) >= 500.0 else 0.14
+		var weapon_color: Color = spec.color
+		source.last_target = String(weapon_target.id)
+		source.last_attack_target = String(weapon_target.id)
+		_fire_laser(source, weapon_target, _weapon_accuracy(source, spec, distance), _weapon_damage(source, spec) * float(source.combat_scale), weapon_color, float(spec.width), trace_time)
+	source.weapon_cooldowns = weapon_cooldowns
+	ships[source_index] = source
+
+
+func _most_threatening_target_for_weapon(source: Dictionary, spec: Dictionary) -> Dictionary:
+	return combat_system.select_target(self, source, spec)
+
+func _can_attack_target(source: Dictionary, target: Dictionary) -> bool:
+	if not source.alive or not target.alive or not _has_clear_line(source.pos, target.pos):
+		return false
+	var distance: float = source.pos.distance_to(target.pos)
+	for weapon_id_variant in source.get("equipped_weapons", []):
+		if distance <= _weapon_range(source, WeaponCatalogClass.get_spec(String(weapon_id_variant))):
+			return true
+	return false
+
+
+func _fire_laser(source: Dictionary, target: Dictionary, hit_chance: float, damage: float, color: Color, width: float, trace_time: float) -> void:
+	combat_system.fire_laser(self, source, target, hit_chance, damage, color, width, trace_time)
+
+func _update_lasers(delta: float) -> void:
+	combat_system.update_lasers(laser_traces, delta)
+
+
+func _has_clear_line(from: Vector2, to: Vector2) -> bool:
+	return combat_system.has_clear_line(from, to, OBSTACLES)
+
+
+func _segment_intersects_circle(from: Vector2, to: Vector2, center: Vector2, radius: float) -> bool:
+	return combat_system.segment_intersects_circle(from, to, center, radius)
+
+
+func _ship_at(point: Vector2, required_team: String = "") -> Dictionary:
+	return battle_queries.ship_at(ships, point, required_team)
+
+
+func _nearest_enemy(ship: Dictionary) -> Dictionary:
+	return battle_queries.nearest_enemy(ships, ship)
+
+
+func _lowest_hull_ally(ship: Dictionary) -> Dictionary:
+	return battle_queries.lowest_hull_ally(ships, ship)
+
+
+func _friendly_center() -> Vector2:
+	return battle_queries.friendly_center(ships)
+
+
+func _alive_count(team: String) -> int:
+	return battle_queries.alive_count(ships, team)
+
+
+func _alive_enemy_kind(kind: String) -> int:
+	return battle_queries.alive_enemy_kind(ships, kind)
+
+
+func _nearby_count(ship: Dictionary, team: String, radius: float) -> int:
+	return battle_queries.nearby_count(ships, ship, team, radius)
+
+
+func _clamp_menu_position(position: Vector2) -> Vector2:
+	return Vector2(clampf(position.x, WORLD.position.x + 12.0, WORLD.end.x - 168.0), clampf(position.y, WORLD.position.y + 12.0, WORLD.end.y - 234.0))
+
+
+func _apply_player_intent(ship_id: String, intent: String, cost: float) -> void:
+	var recipients: Array[String] = []
+	recipients.assign(selected_ship_ids)
+	if recipients.is_empty() or ship_id not in recipients:
+		recipients.clear()
+		recipients.append(ship_id)
+	var applied := 0
+	for index in ships.size():
+		var ship: Dictionary = ships[index]
+		if String(ship.id) not in recipients:
+			continue
+		ship.intent = intent
+		ship.command_intent = intent
+		ship.command_time = 12.0
+		ship.command_strength = 1.0
+		ship.command_bias = float(ship.command_strength)
+		ship.decision = "玩家偏好：%s（12 秒弧线衰减）" % INTENT_NAMES[intent]
+		ship.gear = _recommended_gear(intent)
+		_mark_flash(ship, "intent")
+		_mark_flash(ship, _factor_for_intent(intent))
+		ships[index] = ship
+		applied += 1
+	if applied > 0:
+		command_points -= cost
+		_add_log("对 %d 艘舰船下达：%s。" % [applied, INTENT_NAMES[intent]])
+
+
+func _set_manual_gear(ship_id: String, gear: int) -> void:
+	for index in ships.size():
+		var ship: Dictionary = ships[index]
+		if ship.id != ship_id:
+			continue
+		ship.gear = gear
+		ship.gear_lock = 12.0
+		ship.decision = "玩家调速：%s档（12 秒）" % ["低" if gear == 0 else "中" if gear == 1 else "高"]
+		ships[index] = ship
+		_add_log("%s 速度档设为 %d。" % [ship.name, gear + 1])
+		return
+
+
+func _add_log(message: String) -> void:
+	event_log.push_front(message)
+	if event_log.size() > 4:
+		event_log.pop_back()
+
+
+func _tactical_field_sample(world_point: Vector2) -> Dictionary:
+	match tactical_layer:
+		"team_mood":
+			var total_weight := 0.0
+			var atmosphere := 0.0
+			for ship in ships:
+				if not ship.alive or ship.team != "friendly":
+					continue
+				var distance: float = ship.pos.distance_to(world_point)
+				var weight := exp(-pow(distance / 440.0, 2.0))
+				var state: Dictionary = ship.get("team_state", {})
+				var mood: float = (float(state.get("mood", 0.0)) + 1.0) * 0.5
+				var organization: float = (float(state.get("organization", 0.0)) + 1.0) * 0.5
+				atmosphere += weight * (mood * 0.62 + organization * 0.38)
+				total_weight += weight
+			if total_weight <= 0.01:
+				return {"intensity": 0.0, "color": Color.TRANSPARENT}
+			var strength: float = clampf(total_weight * 0.55, 0.0, 1.0)
+			var tone: float = clampf(atmosphere / total_weight, 0.0, 1.0)
+			return {"intensity": strength * 0.34, "color": Color("502348").lerp(Color("24dfff"), tone)}
+		"friendly_weapon", "enemy_weapon":
+			var wanted_team := "friendly" if tactical_layer == "friendly_weapon" else "enemy"
+			var output_sum := 0.0
+			for ship in ships:
+				if not ship.alive or ship.team != wanted_team or not _has_clear_line(ship.pos, world_point):
+					continue
+				var peak: float = maxf(0.01, float(ship.get("combat_curve", {}).get("peak_value", 1.0)))
+				output_sum += clampf(_curve_value(ship, ship.pos.distance_to(world_point)) / peak, 0.0, 1.0)
+			var strength: float = 1.0 - exp(-output_sum * 0.72)
+			var field_color := Color("249dff") if wanted_team == "friendly" else Color("ff3d54")
+			return {"intensity": strength * 0.36, "color": field_color}
+	return {"intensity": 0.0, "color": Color.TRANSPARENT}
+
+
+func _get_ship(ship_id: String) -> Dictionary:
+	for ship in ships:
+		if ship.id == ship_id:
+			return ship
+	return {}
+
+
+func _ship_index(ship_id: String) -> int:
+	for index in ships.size():
+		if String(ships[index].id) == ship_id:
+			return index
+	return -1
+
+
+func _set_equipped_weapon(ship_id: String, slot: int, weapon_id: String) -> void:
+	var index: int = _ship_index(ship_id)
+	if index < 0:
+		return
+	var ship: Dictionary = ships[index]
+	var equipped: Array = ship.equipped_weapons
+	if weapon_id in equipped and String(equipped[slot]) != weapon_id:
+		_add_log("同一舰船不能重复装备同种武器。")
+		return
+	equipped[slot] = weapon_id
+	ship.equipped_weapons = equipped
+	ship.weapon_cooldowns[weapon_id] = 0.0
+	_rebuild_combat_curve(ship)
+	ships[index] = ship
+	_add_log("%s 装备 %s" % [ship.name, WeaponCatalogClass.get_spec(weapon_id).name])
+
+
+func _swap_npc_assignment(ship_id: String, npc_id: String) -> void:
+	var left_index: int = _ship_index(ship_id)
+	var right_index := -1
+	for index in ships.size():
+		if ships[index].team == "friendly" and String(ships[index].npc_id) == npc_id:
+			right_index = index
+			break
+	if left_index < 0 or right_index < 0 or left_index == right_index:
+		return
+	var left: Dictionary = ships[left_index]
+	var right: Dictionary = ships[right_index]
+	for key in ["npc_id", "npc_name", "personality", "skill_library", "equipped_skills", "skill_states"]:
+		var temporary = left[key]
+		left[key] = right[key]
+		right[key] = temporary
+	ships[left_index] = left
+	ships[right_index] = right
+	_add_log("%s 与 %s 交换了 NPC。" % [left.name, right.name])
+
+
+func _toggle_npc_skill(ship_id: String, skill_id: String) -> void:
+	var index: int = _ship_index(ship_id)
+	if index < 0:
+		return
+	var ship: Dictionary = ships[index]
+	if skill_id in ship.equipped_skills:
+		ship.equipped_skills.erase(skill_id)
+	elif ship.equipped_skills.size() < 3:
+		ship.equipped_skills.append(skill_id)
+	else:
+		_add_log("该 NPC 的技能槽已满。")
+		return
+	ships[index] = ship
